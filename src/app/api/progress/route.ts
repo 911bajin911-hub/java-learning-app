@@ -1,43 +1,37 @@
 import { NextRequest, NextResponse } from "next/server";
-import { promises as fs } from "fs";
-import path from "path";
+import { redis } from "@/lib/redis";
 
-const PROGRESS_FILE = path.join(process.cwd(), "data", "progress.json");
-
-async function ensureDir() {
-  const dir = path.dirname(PROGRESS_FILE);
-  try {
-    await fs.access(dir);
-  } catch {
-    await fs.mkdir(dir, { recursive: true });
-  }
+function redisKey(code: string) {
+  return `progress:${code.toUpperCase()}`;
 }
 
-export async function GET() {
+export async function GET(request: NextRequest) {
+  const code = request.nextUrl.searchParams.get("code");
+  if (!code || code.length !== 6) {
+    return NextResponse.json({ error: "Invalid sync code" }, { status: 400 });
+  }
+
   try {
-    await ensureDir();
-    const data = await fs.readFile(PROGRESS_FILE, "utf-8");
-    return NextResponse.json(JSON.parse(data));
+    const data = await redis.get(redisKey(code));
+    if (!data) {
+      return NextResponse.json({ data: null, updatedAt: null });
+    }
+    return NextResponse.json(data);
   } catch {
-    return NextResponse.json({
-      chapters: {},
-      exerciseResults: {},
-      dailyLog: {},
-      mistakes: [],
-    });
+    return NextResponse.json({ data: null, updatedAt: null });
   }
 }
 
 export async function POST(request: NextRequest) {
   try {
-    const body = await request.json();
-    await ensureDir();
-    await fs.writeFile(PROGRESS_FILE, JSON.stringify(body, null, 2), "utf-8");
+    const { code, data, updatedAt } = await request.json();
+    if (!code || code.length !== 6) {
+      return NextResponse.json({ error: "Invalid sync code" }, { status: 400 });
+    }
+
+    await redis.set(redisKey(code), JSON.stringify({ data, updatedAt }));
     return NextResponse.json({ success: true });
-  } catch (error) {
-    return NextResponse.json(
-      { error: "Failed to save progress" },
-      { status: 500 }
-    );
+  } catch {
+    return NextResponse.json({ error: "Failed to save" }, { status: 500 });
   }
 }

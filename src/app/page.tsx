@@ -7,16 +7,17 @@ import ScoreChart from "@/components/dashboard/ScoreChart";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { ArrowRight } from "lucide-react";
-import { getRecommendedChapter, loadProgress, getTodayStr } from "@/lib/progress";
+import { getRecommendedChapter, loadProgress, getTodayStr, pullProgressFromServer } from "@/lib/progress";
 import { chapters } from "@/data/curriculum";
 import { useEffect, useState } from "react";
 import Link from "next/link";
+import SyncSettings from "@/components/sync/SyncSettings";
 
 export default function Dashboard() {
   const [recommended, setRecommended] = useState<number>(1);
   const [todayChapters, setTodayChapters] = useState<number[]>([]);
 
-  useEffect(() => {
+  const refreshDashboard = () => {
     setRecommended(getRecommendedChapter());
     const progress = loadProgress();
     const today = getTodayStr();
@@ -24,6 +25,13 @@ export default function Dashboard() {
     if (log) {
       setTodayChapters(log.chaptersStudied);
     }
+  };
+
+  useEffect(() => {
+    refreshDashboard();
+    pullProgressFromServer().then((merged) => {
+      if (merged) refreshDashboard();
+    });
   }, []);
 
   const recommendedChapter = chapters.find((c) => c.id === recommended);
@@ -68,6 +76,8 @@ export default function Dashboard() {
         <HeatmapCalendar />
         <ScoreChart />
       </div>
+
+      <SyncSettings onSynced={refreshDashboard} />
 
       {todayChapters.length > 0 && (
         <Card>

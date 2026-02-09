@@ -1,8 +1,10 @@
 "use client";
 
-import { UserProgress, DailyLog, MistakeEntry, ExerciseAnswer } from "@/types/progress";
+import { UserProgress } from "@/types/progress";
+import { getSyncCode } from "@/lib/sync";
 
 const STORAGE_KEY = "java-learning-progress";
+const UPDATED_AT_KEY = "java-learning-progress-updatedAt";
 
 function getDefaultProgress(): UserProgress {
   return {
@@ -26,20 +28,141 @@ export function loadProgress(): UserProgress {
 
 export function saveProgress(progress: UserProgress): void {
   if (typeof window === "undefined") return;
+  const now = new Date().toISOString();
   localStorage.setItem(STORAGE_KEY, JSON.stringify(progress));
-  syncProgressToServer(progress);
+  localStorage.setItem(UPDATED_AT_KEY, now);
+  syncProgressToServer(progress, now);
 }
 
-async function syncProgressToServer(progress: UserProgress): Promise<void> {
+async function syncProgressToServer(progress: UserProgress, updatedAt: string): Promise<void> {
   try {
+    const syncCode = getSyncCode();
+    if (!syncCode) return;
+
     await fetch("/api/progress", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(progress),
+      body: JSON.stringify({ code: syncCode, data: progress, updatedAt }),
     });
   } catch {
     // Silently fail - localStorage is the primary store
   }
+}
+
+export async function pullProgressFromServer(): Promise<UserProgress | null> {
+  try {
+    const syncCode = getSyncCode();
+    if (!syncCode) return null;
+
+    const res = await fetch(`/api/progress?code=${syncCode}`);
+    if (!res.ok) return null;
+
+    const result = await res.json();
+    if (!result.data) return null;
+
+    const remoteData: UserProgress = result.data;
+    const remoteUpdatedAt: string = result.updatedAt || "";
+    const localUpdatedAt = localStorage.getItem(UPDATED_AT_KEY) || "";
+
+    if (remoteUpdatedAt > localUpdatedAt) {
+      const merged = mergeProgress(loadProgress(), remoteData);
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(merged));
+      localStorage.setItem(UPDATED_AT_KEY, remoteUpdatedAt);
+      return merged;
+    }
+
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function mergeProgress(local: UserProgress, remote: UserProgress): UserProgress {
+  const merged: UserProgress = {
+    chapters: { ...local.chapters },
+    exerciseResults: { ...local.exerciseResults },
+    dailyLog: { ...local.dailyLog },
+    mistakes: [...local.mistakes],
+  };
+
+  // chapters: merge with union of sectionsRead, prefer more advanced status
+  for (const [id, remoteCh] of Object.entries(remote.chapters)) {
+    const chId = Number(id);
+    const localCh = merged.chapters[chId];
+    if (!localCh) {
+      merged.chapters[chId] = remoteCh;
+    } else {
+      const betterStatus =
+        remoteCh.status === "completed" || localCh.status === "completed"
+          ? "completed"
+          : remoteCh.status === "in_progress" || localCh.status === "in_progress"
+            ? "in_progress"
+            : "not_started";
+      const newer = remoteCh.lastAccessedAt > localCh.lastAccessedAt ? remoteCh : localCh;
+      merged.chapters[chId] = {
+        ...newer,
+        sectionsRead: [...new Set([...localCh.sectionsRead, ...remoteCh.sectionsRead])],
+        status: betterStatus,
+      };
+    }
+  }
+
+  // exerciseResults: merge answers, prefer latest attempt
+  for (const [id, remoteEx] of Object.entries(remote.exerciseResults)) {
+    const chId = Number(id);
+    const localEx = merged.exerciseResults[chId];
+    if (!localEx) {
+      merged.exerciseResults[chId] = remoteEx;
+    } else {
+      const mergedAnswers = { ...localEx.answers };
+      for (const [qId, remoteAns] of Object.entries(remoteEx.answers)) {
+        const localAns = mergedAnswers[qId];
+        if (!localAns || remoteAns.lastAttemptAt > localAns.lastAttemptAt) {
+          mergedAnswers[qId] = {
+            ...remoteAns,
+            attempts: Math.max(remoteAns.attempts, localAns?.attempts || 0),
+          };
+        }
+      }
+      const score = Object.values(mergedAnswers).filter((a) => a.correct).length;
+      merged.exerciseResults[chId] = {
+        score,
+        total: Math.max(localEx.total, remoteEx.total),
+        answers: mergedAnswers,
+      };
+    }
+  }
+
+  // dailyLog: take larger values
+  for (const [date, remoteLog] of Object.entries(remote.dailyLog)) {
+    const localLog = merged.dailyLog[date];
+    if (!localLog) {
+      merged.dailyLog[date] = remoteLog;
+    } else {
+      merged.dailyLog[date] = {
+        chaptersStudied: [...new Set([...localLog.chaptersStudied, ...remoteLog.chaptersStudied])],
+        exercisesSolved: Math.max(localLog.exercisesSolved, remoteLog.exercisesSolved),
+        correctAnswers: Math.max(localLog.correctAnswers, remoteLog.correctAnswers),
+        studyMinutes: Math.max(localLog.studyMinutes, remoteLog.studyMinutes),
+      };
+    }
+  }
+
+  // mistakes: merge by chapterId + questionId
+  const mistakeMap = new Map<string, (typeof merged.mistakes)[0]>();
+  for (const m of [...merged.mistakes, ...remote.mistakes]) {
+    const key = `${m.chapterId}:${m.questionId}`;
+    const existing = mistakeMap.get(key);
+    if (!existing || m.lastWrongAt > existing.lastWrongAt) {
+      mistakeMap.set(key, {
+        ...m,
+        wrongCount: Math.max(m.wrongCount, existing?.wrongCount || 0),
+      });
+    }
+  }
+  merged.mistakes = Array.from(mistakeMap.values());
+
+  return merged;
 }
 
 export function getTodayStr(): string {
